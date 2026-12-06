@@ -9,7 +9,8 @@ public class CliClient : IDisposable
 {
     public bool ImportCompleted { get; private set; }
 
-    private volatile int _finishedLoadingCount = 0;
+    private int _activeLoadingSessions;
+    private Task? _loadingSpinnerTask;
 
     private readonly HubConnection _connection;
     private readonly List<IDisposable> _commandListeners = [];
@@ -68,46 +69,53 @@ public class CliClient : IDisposable
 
     public async ValueTask WaitForLoadingToFinishAsync(CancellationToken cancellationToken = default)
     {
-        var currentLoadingCount = _finishedLoadingCount;
-        while (_finishedLoadingCount == currentLoadingCount)
+        while (Volatile.Read(ref _activeLoadingSessions) > 0)
             await Task.Delay(10, cancellationToken);
+
+        var spinnerTask = Interlocked.Exchange(ref _loadingSpinnerTask, null);
+        if (spinnerTask != null)
+            await spinnerTask.WaitAsync(cancellationToken);
     }
 
-    private async Task ShowLogMessage(string message)
+    private void ShowLogMessage(string message)
     {
-        if (_logMessageChannel == null)
-        {
-            AnsiConsole.MarkupLine($"[white bold]{message}[/]");
+        var channel = Volatile.Read(ref _logMessageChannel);
+        if (channel != null && channel.Writer.TryWrite(message))
             return;
-        }
 
-        await _logMessageChannel.Writer.WriteAsync(message);
+        AnsiConsole.MarkupLineInterpolated($"[white bold]{message}[/]");
     }
 
     private void BeginLoading()
     {
-        _logMessageChannel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
+        Interlocked.Increment(ref _activeLoadingSessions);
+
+        var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
         {
             SingleReader = true,
-            SingleWriter = true,
+            SingleWriter = false,
             AllowSynchronousContinuations = true
         });
 
-        AnsiConsole.Status()
+        Volatile.Write(ref _logMessageChannel, channel);
+
+        var spinnerTask = AnsiConsole.Status()
             .Spinner(Spinner.Known.Triangle)
             .StartAsync("Loading", async ctx =>
             {
-                await foreach (var newLogMessage in _logMessageChannel.Reader.ReadAllAsync())
+                await foreach (var newLogMessage in channel.Reader.ReadAllAsync())
                 {
                     ctx.Status(newLogMessage);
                 }
             });
+
+        Volatile.Write(ref _loadingSpinnerTask, spinnerTask);
     }
 
     private void FinishLoading()
     {
-        _logMessageChannel?.Writer.Complete();
-        Interlocked.Increment(ref _finishedLoadingCount);
+        Interlocked.Exchange(ref _logMessageChannel, null)?.Writer.TryComplete();
+        Interlocked.Decrement(ref _activeLoadingSessions);
     }
 
     private static void ShowInfoToast(string message)
@@ -134,6 +142,8 @@ public class CliClient : IDisposable
     public void Dispose()
     {
         GC.SuppressFinalize(this);
+
+        Interlocked.Exchange(ref _logMessageChannel, null)?.Writer.TryComplete();
 
         foreach (var listener in _commandListeners)
             listener.Dispose();

@@ -14,7 +14,7 @@ internal abstract class BaseCommand<T>(PortProvider portProvider) : AsyncCommand
 
     public override async Task<int> ExecuteAsync(CommandContext context, T settings)
     {
-        var connection = new HubConnectionBuilder().WithUrl($"http://localhost:{_serverPort}{HubPath}")
+        await using var connection = new HubConnectionBuilder().WithUrl($"http://localhost:{_serverPort}{HubPath}")
             .AddJsonProtocol(options =>
             {
                 options.PayloadSerializerOptions.TypeInfoResolverChain.Insert(0,

@@ -10,11 +10,6 @@ internal sealed class InteractiveCommand(PortProvider portProvider) : BaseComman
 
     protected override async Task<int> ExecuteAsync(CliClient client, Settings settings)
     {
-        Console.CancelKeyPress += (e, evt) =>
-        {
-            Environment.Exit(0);
-        };
-
         AnsiConsole.MarkupLine("[white bold]meow :3 Welcome to the interactive Il2CppInspectorRedux CLI~[/]");
         AnsiConsole.MarkupLine("(For regular CLI usage, use the process command)");
         AnsiConsole.MarkupLine("");
@@ -91,6 +86,12 @@ internal sealed class InteractiveCommand(PortProvider portProvider) : BaseComman
                 });
 
             AnsiConsole.MarkupLine("[green bold]Successfully[/] [white bold]created disassembler script![/]");
+        }
+
+        if (outputFormats.Count > 0)
+        {
+            await client.StartExport();
+            await client.WaitForLoadingToFinishAsync();
         }
 
         return 0;
