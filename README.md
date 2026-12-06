@@ -334,6 +334,9 @@ The `--seperate-attributes` switch directs Il2CppInspector to put assembly-level
 
 ### Adding metadata to your IDA workflow
 
+> [!TIP]
+> **Large binaries / IDA 9.4–9.5+?** Use the [Fast Headless IDA Workflow](docs/IDA_Fast_Workflow.md) (`build_til.py` + `il2cpp_xrefs.bin` + `idat -A -a`) to precompile `il2cpp.til`, skip multi-hour initial auto-analysis, import precomputed Data Xrefs, and generate a ready-to-F5 `.i64` database in minutes.
+
 **NOTE:** IDA 7.6+ is required, but 7.7 is recommended. You also need to use Python 3.8+ to be able to run the script.
 
 **NOTE:** Run script as-soon-as-possible after IDA loads binary into database!

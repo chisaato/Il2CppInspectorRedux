@@ -1,4 +1,10 @@
 ﻿# IDA-specific implementation
+import os
+import re
+import time
+import struct
+import shutil
+import itertools
 import ida_kernwin
 import ida_name
 import ida_idaapi
@@ -10,8 +16,9 @@ import ida_ua
 import ida_segment
 import ida_funcs
 import ida_xref
+import ida_loader
+import ida_strlist
 import ida_pro
-import itertools
 
 IDACLANG_AVAILABLE = False
 FOLDERS_AVAILABLE = False
@@ -33,7 +40,6 @@ try:
             BaseDisassemblerInterface,
             ScriptContext,
         )
-        import os
         from datetime import datetime
 except ImportError:
     pass
@@ -43,6 +49,22 @@ TINFO_DEFINITE = (
 )
 DEFAULT_TIL: "ida_typeinf.til_t" = None  # type: ignore
 
+# Strip trailing function identifier before '(' while avoiding '_' which may be a macro in SDK headers
+_TRAILING_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\s*$")
+
+
+def _normalize_function_signature(sig: str) -> str:
+    paren_idx = sig.find("(")
+    if paren_idx == -1:
+        return sig
+    prefix = sig[:paren_idx]
+    if "(" in prefix:
+        return sig
+    normalized_prefix = _TRAILING_IDENT_RE.sub("__il2cpp_fn", prefix, count=1)
+    if normalized_prefix == prefix:
+        return sig
+    return normalized_prefix + sig[paren_idx:]
+
 
 class IDADisassemblerInterface(BaseDisassemblerInterface):
     supports_fake_string_segment = True
@@ -50,13 +72,22 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
     _status: BaseStatusHandler
 
     _type_cache: dict
-    _folders: list[str]
+    _folders: set[str]
 
     _function_dirtree: "ida_dirtree.dirtree_t"
     _cached_genflags: int
+    _autoanalysis_disabled: bool
+    _fast_func_bounds: bool
     _skip_function_creation: bool
+    _skip_func_types: bool
+    _skip_dirtree: bool
+    _skip_strlist: bool
+    _skip_xrefs: bool
     _is_32_bit: bool
     _fake_segments_base: int
+    _use_fast_func_start: bool
+    _fallback_insn_step: int
+    _deferred_decode_ranges: list[tuple[int, int]]
 
     _original_selected_parser: str | None
 
@@ -64,32 +95,113 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
         self._status = status
 
         self._type_cache = {}
-        self._folders = []
+        self._folders = set()
 
         self._cached_genflags = 0
-        self._skip_function_creation = False
+        self._autoanalysis_disabled = False
+        self._fast_func_bounds = os.environ.get("IL2CPP_FAST_FUNC_BOUNDS", "") == "1"
+        self._skip_function_creation = os.environ.get("IL2CPP_SKIP_FUNC_CREATION", "") == "1"
+        self._skip_func_types = os.environ.get("IL2CPP_SKIP_FUNC_TYPES", "") == "1"
+        self._skip_dirtree = os.environ.get("IL2CPP_SKIP_DIRTREE", "") == "1"
+        self._skip_strlist = os.environ.get("IL2CPP_SKIP_STRLIST", "") == "1"
+        self._skip_xrefs = os.environ.get("IL2CPP_SKIP_XREFS", "") == "1"
         self._is_32_bit = False
         self._fake_segments_base = 0
+        self._use_fast_func_start = ida_pro.IDA_SDK_VERSION >= 940
+        self._fallback_insn_step = 4
+        self._deferred_decode_ranges = []
 
-        self._original_selected_parser = ""
+        self._original_selected_parser = None
 
     def _get_type(self, type: str):
-        if type not in self._type_cache:
-            info = ida_typeinf.idc_parse_decl(DEFAULT_TIL, type, ida_typeinf.PT_RAWARGS)
-            if info is None:
-                print(f"Failed to create type {type}.")
-                return None
+        cached = self._type_cache.get(type)
+        if cached is not None or type in self._type_cache:
+            return cached
 
-            self._type_cache[type] = info[1:]
+        info = ida_typeinf.idc_parse_decl(DEFAULT_TIL, type, ida_typeinf.PT_RAWARGS)
+        if info is None:
+            print(f"Failed to create type {type}.")
+            self._type_cache[type] = None
+            return None
 
-        return self._type_cache[type]
+        parsed = info[1:]
+        self._type_cache[type] = parsed
+        return parsed
 
     def get_script_directory(self) -> str:
         return os.path.dirname(os.path.realpath(__file__))
 
+    def _find_precompiled_tils(self) -> list[str]:
+        script_dir = self.get_script_directory()
+        til_files: list[str] = []
+
+        til_dir = os.path.join(script_dir, "til")
+        if os.path.isdir(til_dir):
+            entries = [
+                os.path.join(til_dir, name)
+                for name in os.listdir(til_dir)
+                if name.lower().endswith(".til") and os.path.isfile(os.path.join(til_dir, name))
+            ]
+            entries.sort(key=lambda p: (0 if "base" in os.path.basename(p).lower() else 1, os.path.basename(p).lower()))
+            til_files.extend(entries)
+
+        if not til_files:
+            header_rel = "%TYPE_HEADER_RELATIVE_PATH%"
+            header_stem = os.path.splitext(os.path.basename(header_rel))[0]
+            for candidate in (
+                os.path.join(script_dir, f"{header_stem}.til"),
+                os.path.join(script_dir, "il2cpp.til"),
+            ):
+                if os.path.isfile(candidate):
+                    til_files.append(candidate)
+                    break
+
+        return til_files
+
+    def _get_idb_directory(self) -> str:
+        idb_path = ida_loader.get_path(ida_loader.PATH_TYPE_IDB)
+        if idb_path:
+            return os.path.dirname(os.path.abspath(idb_path))
+        input_path = ida_nalt.get_input_file_path()
+        if input_path:
+            return os.path.dirname(os.path.abspath(input_path))
+        return ""
+
+    def _load_precompiled_tils(self) -> int:
+        til_files = self._find_precompiled_tils()
+        if not til_files:
+            return 0
+
+        idb_dir = self._get_idb_directory()
+        loaded = 0
+        t0 = time.monotonic()
+        addtil_failed = getattr(ida_typeinf, "ADDTIL_FAILED", 0)
+        for til_path in til_files:
+            target_til = til_path
+            if idb_dir and os.path.realpath(os.path.dirname(til_path)) != os.path.realpath(idb_dir):
+                dst_til = os.path.join(idb_dir, os.path.basename(til_path))
+                try:
+                    if not os.path.isfile(dst_til) or os.path.getsize(dst_til) != os.path.getsize(til_path) or os.path.getmtime(dst_til) < os.path.getmtime(til_path):
+                        shutil.copy2(til_path, dst_til)
+                    target_til = dst_til
+                    print(f"Synced precompiled TIL alongside IDB: {dst_til}")
+                except OSError as e:
+                    print(f"Warning: could not copy TIL to IDB dir ({e}), loading from {til_path}")
+
+            res = ida_typeinf.add_til(target_til, ida_typeinf.ADDTIL_DEFAULT)
+            if res != addtil_failed:
+                loaded += 1
+                print(f"Loaded precompiled TIL: {target_til} (status={res})")
+            else:
+                print(f"Warning: failed to load precompiled TIL: {target_til}")
+
+        print(f"Loaded {loaded}/{len(til_files)} precompiled TIL(s) in {time.monotonic() - t0:.2f}s")
+        return loaded
+
     def on_start(self):
         # Disable autoanalysis
         self._cached_genflags = ida_ida.inf_get_genflags()
+        self._autoanalysis_disabled = (self._cached_genflags & ida_ida.INFFL_AUTO) == 0
         ida_ida.inf_set_genflags(self._cached_genflags & ~ida_ida.INFFL_AUTO)
 
         # Unload type libraries we know to cause issues - like the c++ linux one
@@ -113,73 +225,199 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
 
         self._status.update_step("Processing Types")
 
-        if IDACLANG_AVAILABLE:
-            header_path = os.path.join(
-                self.get_script_directory(), "%TYPE_HEADER_RELATIVE_PATH%"
-            )
-            ida_srclang.set_parser_argv(
-                "clang", "-target x86_64-pc-linux -x c++ -D_IDACLANG_=1"
-            )  # -target required for 8.3+
-            ida_srclang.parse_decls_with_parser("clang", None, header_path, True)
-        else:
-            original_macros = ida_typeinf.get_c_macros()
-            if original_macros is None:
-                original_macros = ""
-
-            ida_typeinf.set_c_macros(original_macros + ";_IDA_=1")
-            ida_typeinf.idc_parse_types(
-                os.path.join(
+        if self._load_precompiled_tils() == 0:
+            if IDACLANG_AVAILABLE:
+                header_path = os.path.join(
                     self.get_script_directory(), "%TYPE_HEADER_RELATIVE_PATH%"
-                ),
-                ida_typeinf.PT_FILE,
-            )
-            ida_typeinf.set_c_macros(original_macros)
+                )
+                ida_srclang.set_parser_argv(
+                    "clang", "-target %CLANG_TARGET% -x c++ -D_IDACLANG_=1"
+                )  # -target required for 8.3+
+                ida_srclang.parse_decls_with_parser("clang", None, header_path, True)
+            else:
+                original_macros = ida_typeinf.get_c_macros()
+                if original_macros is None:
+                    original_macros = ""
 
-        # Skip make_function on Windows GameAssembly.dll files due to them predefining all functions through pdata which makes the method very slow
-        if ida_pro.IDA_SDK_VERSION >= 940:
-            self._skip_function_creation = (
-                ida_segment.get_segment_ea_by_name(".pdata") != ida_idaapi.BADADDR
-            )
-        else:
-            self._skip_function_creation = (
-                ida_segment.get_segm_by_name(".pdata") is not None
-            )
+                ida_typeinf.set_c_macros(original_macros + ";_IDA_=1")
+                ida_typeinf.idc_parse_types(
+                    os.path.join(
+                        self.get_script_directory(), "%TYPE_HEADER_RELATIVE_PATH%"
+                    ),
+                    ida_typeinf.PT_FILE,
+                )
+                ida_typeinf.set_c_macros(original_macros)
 
         if self._skip_function_creation:
-            print(".pdata section found, skipping function boundaries")
+            print("IL2CPP_SKIP_FUNC_CREATION=1, skipping function boundaries")
 
-        if FOLDERS_AVAILABLE:
+        if FOLDERS_AVAILABLE and not self._skip_dirtree:
             self._function_dirtree = ida_dirtree.get_std_dirtree(
                 ida_dirtree.DIRTREE_FUNCS
             )
 
         self._is_32_bit = ida_ida.inf_is_32bit_exactly()
+        proc_name = (ida_ida.inf_get_procname() or "").lower()
+        self._fallback_insn_step = 4 if proc_name.startswith("arm") else 1
 
-        # this has to be done to speed up type applying significantly
-        if ida_pro.IDA_SDK_VERSION > 950:
-            self._original_selected_parser = ida_srclang.get_selected_parser_name()
-            ida_srclang.select_parser_by_name("legacy")
+        # Switch to legacy parser for fast per-function declaration parsing (>= 940 covers IDA 9.4/9.5+)
+        if IDACLANG_AVAILABLE and ida_pro.IDA_SDK_VERSION >= 940:
+            try:
+                self._original_selected_parser = ida_srclang.get_selected_parser_name()
+                if self._original_selected_parser != "legacy":
+                    ida_srclang.select_parser_by_name("legacy")
+            except Exception as e:
+                print(f"Note: could not switch parser to legacy: {e}")
+                self._original_selected_parser = None
 
     def on_finish(self):
         ida_ida.inf_set_genflags(self._cached_genflags)
 
-        if ida_pro.IDA_SDK_VERSION > 950:
-            ida_srclang.select_parser_by_name(self._original_selected_parser or "")
+        if (
+            IDACLANG_AVAILABLE
+            and ida_pro.IDA_SDK_VERSION >= 940
+            and self._original_selected_parser
+        ):
+            try:
+                ida_srclang.select_parser_by_name(self._original_selected_parser)
+            except Exception:
+                pass
+
+        if self._deferred_decode_ranges:
+            self._status.update_step("Decoding loader function bodies", len(self._deferred_decode_ranges))
+            t0 = time.monotonic()
+            decode_range = self._decode_range
+            update_progress = self._status.update_progress
+            for start_ea, limit_ea in self._deferred_decode_ranges:
+                decode_range(start_ea, limit_ea)
+                update_progress()
+            print(f"[IL2CPP] Decoded {len(self._deferred_decode_ranges)} loader function bodies in {time.monotonic() - t0:.2f}s")
+            self._deferred_decode_ranges.clear()
+
+        if not self._skip_xrefs:
+            self._load_precomputed_xrefs()
+
+        if not self._skip_strlist:
+            self._status.update_step("Building string list")
+            t0 = time.monotonic()
+            ida_strlist.build_strlist()
+            qty = ida_strlist.get_strlist_qty()
+            print(f"[IL2CPP] Built string list: {qty} strings in {time.monotonic() - t0:.2f}s")
+
+    def _load_precomputed_xrefs(self):
+        xrefs_rel = "%XREFS_RELATIVE_PATH%"
+        if not xrefs_rel:
+            return
+
+        xrefs_path = os.path.join(self.get_script_directory(), xrefs_rel)
+        if not os.path.isfile(xrefs_path):
+            return
+
+        with open(xrefs_path, "rb") as f:
+            buf = f.read()
+
+        if len(buf) < 16:
+            return
+
+        magic, version, count, _ = struct.unpack_from("<4sIII", buf, 0)
+        if magic != b"I2XR" or version != 1 or count == 0:
+            return
+
+        payload_end = 16 + count * 17
+        if len(buf) < payload_end:
+            print(f"[IL2CPP] Warning: truncated xref file {xrefs_path}")
+            return
+
+        self._status.update_step("Applying precomputed data xrefs", count)
+        t0 = time.monotonic()
+        kind_map = (ida_xref.dr_O, ida_xref.dr_O, ida_xref.dr_W, ida_xref.dr_R)
+        add_dref = ida_xref.add_dref
+        create_insn = ida_ua.create_insn
+        dr_o = ida_xref.dr_O
+        update_progress = self._status.update_progress
+        view = memoryview(buf)[16:payload_end]
+
+        for from_ea, to_ea, kind in struct.iter_unpack("<QQB", view):
+            dref_kind = kind_map[kind] if kind < 4 else dr_o
+            if not add_dref(from_ea, to_ea, dref_kind):
+                if create_insn(from_ea) > 0:
+                    add_dref(from_ea, to_ea, dref_kind)
+            update_progress()
+
+        print(f"[IL2CPP] Applied {count} precomputed data xrefs in {time.monotonic() - t0:.2f}s")
+
+    def _decode_range(self, start: int, limit: int):
+        cur = start
+        create_insn = ida_ua.create_insn
+        get_flags = ida_bytes.get_flags
+        is_code = ida_bytes.is_code
+        get_item_size = ida_bytes.get_item_size
+        step = self._fallback_insn_step
+        while cur < limit:
+            if is_code(get_flags(cur)):
+                sz = get_item_size(cur)
+            else:
+                sz = create_insn(cur)
+            cur += sz if sz > 0 else step
 
     def define_function(self, address: int, end: Union[int, None] = None):
         if self._skip_function_creation:
             return
 
-        ida_bytes.del_items(
-            address, ida_bytes.DELIT_SIMPLE, 12
-        )  # Undefine x bytes which should hopefully be enough for the first instruction
-        ida_ua.create_insn(address)  # Create instruction at start
-        if not ida_funcs.add_func(
-            address, end if end is not None else ida_idaapi.BADADDR
-        ):  # This fails if the function doesn't start with an instruction
-            print(
-                f"failed to mark function {hex(address)}-{hex(end) if end is not None else '???'} as function"
-            )
+        if self._autoanalysis_disabled and not self._fast_func_bounds:
+            existing = ida_funcs.get_func(address)
+            if existing is not None:
+                if existing.start_ea == address:
+                    first_end = (
+                        address + ida_bytes.get_item_size(address)
+                        if ida_bytes.is_code(ida_bytes.get_flags(address))
+                        else address
+                    )
+                    func_end = existing.end_ea
+                    if (
+                        first_end < func_end
+                        and (func_end - address) <= 0x20000
+                        and not ida_bytes.is_code(ida_bytes.get_flags(first_end))
+                    ):
+                        seg = ida_segment.getseg(address)
+                        limit = min(func_end, seg.end_ea) if seg is not None else func_end
+                        self._deferred_decode_ranges.append((first_end, limit))
+                return
+        else:
+            # Skip functions already created by loaders/autoanalysis (PE .pdata, Mach-O LC_FUNCTION_STARTS, ELF .eh_frame)
+            if self._use_fast_func_start:
+                if ida_funcs.get_func_start(address) != ida_idaapi.BADADDR:
+                    return
+            else:
+                if ida_funcs.get_func(address) is not None:
+                    return
+
+        if not ida_bytes.is_code(ida_bytes.get_flags(address)):
+            ida_bytes.del_items(
+                address, ida_bytes.DELIT_SIMPLE, 12
+            )  # Undefine x bytes which should hopefully be enough for the first instruction
+            ida_ua.create_insn(address)  # Create instruction at start
+
+        if self._autoanalysis_disabled and not self._fast_func_bounds:
+            if end is not None and 0 < (end - address) <= 0x20000:
+                seg = ida_segment.getseg(address)
+                limit = min(end, seg.end_ea) if seg is not None else end
+                self._decode_range(address, limit)
+                if ida_funcs.add_func(address, limit):
+                    return
+            if ida_funcs.add_func(address, ida_idaapi.BADADDR):
+                return
+            if end is not None and ida_funcs.add_func(address, end):
+                return
+        else:
+            if ida_funcs.add_func(
+                address, end if end is not None else ida_idaapi.BADADDR
+            ):
+                return
+
+        print(
+            f"failed to mark function {hex(address)}-{hex(end) if end is not None else '???'} as function"
+        )
 
     def define_data_array(self, address: int, type: str, count: int):
         self.set_data_type(address, type)
@@ -212,13 +450,15 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
             print(f"set_type({hex(address)}, {type}); failed!")
 
     def set_function_type(self, address: int, type: str):
-        self.set_data_type(address, type)
+        if self._skip_func_types:
+            return
+        self.set_data_type(address, _normalize_function_signature(type))
 
     def set_data_comment(self, address: int, cmt: str):
         ida_bytes.set_cmt(address, cmt, False)
 
     def set_function_comment(self, address: int, cmt: str):
-        if ida_pro.IDA_SDK_VERSION >= 940:
+        if self._use_fast_func_start:
             func = ida_funcs.get_func_start(address)
             if func == ida_idaapi.BADADDR:
                 return
@@ -247,7 +487,7 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
 
     # optional
     def add_function_to_group(self, address: int, group: str):
-        if not FOLDERS_AVAILABLE:
+        if self._skip_dirtree or not FOLDERS_AVAILABLE:
             return
 
         # enable at your own risk on pre 9.3 - this is slow
@@ -255,7 +495,7 @@ class IDADisassemblerInterface(BaseDisassemblerInterface):
             return
 
         if group not in self._folders:
-            self._folders.append(group)
+            self._folders.add(group)
             self._function_dirtree.mkdir(group)
 
         name = ida_funcs.get_func_name(address)
@@ -309,56 +549,93 @@ class IDAStatusHandler(BaseStatusHandler):
         self.step = "Initializing"
         self.max_items = 0
         self.current_items = 0
-        self.start_time = datetime.now()
-        self.step_start_time = self.start_time
-        self.last_updated_time = datetime.min
+        self.is_batch = bool(getattr(ida_kernwin.cvar, "batch", 0))
+        self.start_mono = time.monotonic()
+        self.step_start_mono = self.start_mono
+        self.last_updated_mono = 0.0
+        self._tick = 0
+        self._has_active_step = False
 
     def initialize(self):
-        ida_kernwin.show_wait_box("Processing")
+        if not self.is_batch:
+            ida_kernwin.show_wait_box("Processing")
 
-    def update(self):
-        if self.was_cancelled():
+    def _log_step_done(self):
+        if self._has_active_step:
+            now = time.monotonic()
+            step_elapsed = now - self.step_start_mono
+            total_elapsed = now - self.start_mono
+            print(
+                f"[IL2CPP] Done '{self.step}': {self.current_items}/{self.max_items} "
+                f"in {step_elapsed:.2f}s (total {total_elapsed:.2f}s)"
+            )
+
+    def update(self, force: bool = False):
+        if not force:
+            self._tick += 1
+            mask = 4095 if self.is_batch else 1023
+            if (self._tick & mask) != 0:
+                return
+
+        if not self.is_batch and self.was_cancelled():
             raise RuntimeError("Cancelled script.")
 
-        current_time = datetime.now()
-        if 0.5 > (current_time - self.last_updated_time).total_seconds():
+        now = time.monotonic()
+        interval = 5.0 if self.is_batch else 0.5
+        if not force and (now - self.last_updated_mono) < interval:
             return
 
-        self.last_updated_time = current_time
+        self.last_updated_mono = now
+        step_elapsed = now - self.step_start_mono
+        total_elapsed = now - self.start_mono
 
-        step_time = current_time - self.step_start_time
-        total_time = current_time - self.start_time
-        message = f"""
+        if self.is_batch:
+            if self.max_items > 0 and self.current_items > 0:
+                print(
+                    f"[IL2CPP]   {self.step}: {self.current_items}/{self.max_items} "
+                    f"({step_elapsed:.1f}s / total {total_elapsed:.1f}s)"
+                )
+        else:
+            message = f"""
 Running IL2CPP script.
 Current Step: {self.step}
 Progress: {self.current_items}/{self.max_items}
-Elapsed: {step_time} ({total_time})
+Elapsed: {step_elapsed:.1f}s ({total_elapsed:.1f}s)
 """
-
-        ida_kernwin.replace_wait_box(message)
+            ida_kernwin.replace_wait_box(message)
 
     def update_step(self, step, max_items=0):
-        print(step)
+        self._log_step_done()
+        print(f"[IL2CPP] Step: {step} ({max_items} items)" if max_items else f"[IL2CPP] Step: {step}")
 
         self.step = step
         self.max_items = max_items
         self.current_items = 0
-        self.step_start_time = datetime.now()
-        self.last_updated_time = datetime.min
-        self.update()
+        self.step_start_mono = time.monotonic()
+        self.last_updated_mono = 0.0
+        self._tick = 0
+        self._has_active_step = True
+        self.update(force=True)
 
     def update_progress(self, new_progress=1):
         self.current_items += new_progress
-        self.update()
+        self.update(force=False)
 
     def was_cancelled(self):
+        if self.is_batch:
+            return False
         return ida_kernwin.user_cancelled()
 
     def shutdown(self):
-        ida_kernwin.hide_wait_box()
+        self._log_step_done()
+        if not self.is_batch:
+            ida_kernwin.hide_wait_box()
 
 
 status = IDAStatusHandler()
 backend = IDADisassemblerInterface(status)
 context = ScriptContext(backend, status)
 context.process()
+
+if status.is_batch and os.environ.get("IL2CPP_NO_QEXIT", "") != "1":
+    ida_pro.qexit(0)

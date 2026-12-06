@@ -57,14 +57,61 @@ namespace Il2CppInspector.Outputs
             var ns = $"{typeof(PythonScript).Namespace}.ScriptResources";
             var baseScipt = ResourceHelper.GetText($"{ns}.shared_base.py");
             var impl = ResourceHelper.GetText($"{ns}.Targets.{target}.py");
+            var clangTarget = getClangTarget();
+
+            var outputDir = Path.GetDirectoryName(Path.GetFullPath(outputFile))!;
+            var xrefsRelativePath = string.Empty;
+
+            if (target.Equals("IDA", StringComparison.OrdinalIgnoreCase))
+            {
+                var buildTilScript = ResourceHelper.GetText($"{ns}.build_til.py")
+                    .Replace("%TYPE_HEADER_RELATIVE_PATH%", typeHeaderRelativePath.ToEscapedString())
+                    .Replace("%TARGET_UNITY_VERSION%", model.UnityHeaders.ToString())
+                    .Replace("%CLANG_TARGET%", clangTarget);
+
+                var buildTilPath = Path.Combine(outputDir, "build_til.py");
+                File.WriteAllText(buildTilPath, buildTilScript);
+
+                var xrefsPath = Path.Combine(outputDir, Path.GetFileNameWithoutExtension(outputFile) + "_xrefs.bin");
+                int xrefCount = XrefScanner.WriteXrefsToFile(model, xrefsPath);
+                if (xrefCount == 0 && File.Exists(xrefsPath))
+                    File.Delete(xrefsPath);
+                xrefsRelativePath = getRelativePath(outputFile, xrefsPath);
+            }
 
             var script = string.Join("\n", baseScipt, impl)
                 .Replace("%SCRIPTFILENAME%", Path.GetFileName(outputFile))
                 .Replace("%TYPE_HEADER_RELATIVE_PATH%", typeHeaderRelativePath.ToEscapedString())
                 .Replace("%JSON_METADATA_RELATIVE_PATH%", jsonMetadataRelativePath.ToEscapedString())
-                .Replace("%TARGET_UNITY_VERSION%", model.UnityHeaders.ToString());
+                .Replace("%XREFS_RELATIVE_PATH%", xrefsRelativePath.ToEscapedString())
+                .Replace("%TARGET_UNITY_VERSION%", model.UnityHeaders.ToString())
+                .Replace("%CLANG_TARGET%", clangTarget);
 
             File.WriteAllText(outputFile, script);
+        }
+
+        private string getClangTarget()
+        {
+            var fmt = model.Image?.Format ?? string.Empty;
+            var arch = model.Image?.Arch ?? string.Empty;
+            var isMachO = fmt.StartsWith("Mach-O", StringComparison.OrdinalIgnoreCase);
+
+            if (model.WordSizeBits == 64)
+            {
+                return arch switch
+                {
+                    "ARM64" => isMachO ? "aarch64-apple-darwin" : "aarch64-linux-gnu",
+                    "x64" => isMachO ? "x86_64-apple-darwin" : "x86_64-pc-linux",
+                    _ => isMachO ? "aarch64-apple-darwin" : "x86_64-pc-linux"
+                };
+            }
+
+            return arch switch
+            {
+                "ARM" => isMachO ? "armv7-apple-darwin" : "arm-linux-gnueabihf",
+                "x86" => isMachO ? "i386-apple-darwin" : "i386-pc-linux",
+                _ => "i386-pc-linux"
+            };
         }
 
         private void writeTypes(string typeHeaderFile) => new CppScaffolding(model, useBetterArraySize: true).WriteTypes(typeHeaderFile);
